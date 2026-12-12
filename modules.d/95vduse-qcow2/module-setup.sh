@@ -19,7 +19,8 @@ check() {
 
 # called by dracut
 depends() {
-    # initqueue: 提供 vduse-start.sh 要挂靠的 hook 点（该模块自身也是 255）
+    # base     : 提供 cmdline hook 点与 /sbin/initqueue 之外的基础工具
+    # initqueue: 提供 /sbin/initqueue（udev RUN 用 --settled 排进它的队列）
     # shutdown : 提供 pre-shutdown hook 点，并把 86shutdown/shutdown.sh 装进来
     echo "base initqueue shutdown"
 }
@@ -40,16 +41,22 @@ installkernel() {
 # called by dracut
 install() {
     inst_multiple qemu-storage-daemon vdpa bash mount umount blkid findfs \
-        udevadm modprobe sleep grep cat tr
+        udevadm modprobe sleep grep cat tr readlink cp
     # 可选工具：blockdev 重扫分区表、lsblk 打印诊断。
     # 不额外装 systemctl：解密由 udev 自行触发，本模块不介入。
     inst_multiple -o blockdev lsblk
 
-    # initqueue：dracut 正在等 root=（启用 LUKS 时是 LUKS 容器）设备出现，
-    # 此时拉起后端最合适。设备出现得晚于 udev coldplug，hook 用
-    # --action=change 补 /dev/disk/by-* 链接；之后 udev 按 70-luks.rules
-    # / systemd-cryptsetup-generator 的 unit 自行触发解密。
-    inst_hook initqueue 50 "$moddir/vduse-start.sh"
+    # cmdline：在 systemd-udevd 启动前按 rd.vduse.host 动态写 udev 规则，
+    # 并注册 initqueue/finished 条件。启动脚本不再挂在 initqueue 上轮询，
+    # 而是由规则的 RUN 经 initqueue --settled 排进 dracut-initqueue.service
+    # 执行，与 70crypt/parse-crypt.sh 生成 70-luks.rules 的机制一致。
+    inst_hook cmdline 95 "$moddir/vduse-cmdline.sh"
+    inst_simple "$moddir/vduse-start.sh" /usr/libexec/vduse-qcow2-start
+    inst_simple "$moddir/vduse-finished.sh" /usr/libexec/vduse-qcow2-finished
+    # inst_simple 不保证可执行位（dracut-install 的实现有差异），显式赋权。
+    # 注意 install() 是本模块入口函数，函数体内用 command chmod 绕过查找。
+    command chmod 755 "$initdir/usr/libexec/vduse-qcow2-start"
+    command chmod 644 "$initdir/usr/libexec/vduse-qcow2-finished"
 
     # pre-shutdown：86shutdown/shutdown.sh 会在 killall_proc_mountpoint
     # 与 umount_a 之前 source 这个 hook，是优雅停止后端、让 QEMU flush

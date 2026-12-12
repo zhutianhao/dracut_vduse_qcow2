@@ -65,12 +65,14 @@ echo "内核版本：$KVER"
 # 依赖检查。Fedora 里若包名对不上，用
 #   sudo dnf provides '*/qemu-storage-daemon'
 # 之类命令查出提供该文件的包再装。
-for p in dracut lsinitrd qemu-storage-daemon vdpa bash mount blkid findfs udevadm modprobe; do
+for p in dracut lsinitrd qemu-storage-daemon vdpa bash mount blkid findfs udevadm modprobe readlink cp; do
     command -v "$p" >/dev/null 2>&1 \
         || die "缺少命令 $p（可用 dnf provides '*/$p' 查所属包）"
 done
 for f in modules.d/95vduse-qcow2/module-setup.sh \
+         modules.d/95vduse-qcow2/vduse-cmdline.sh \
          modules.d/95vduse-qcow2/vduse-start.sh \
+         modules.d/95vduse-qcow2/vduse-finished.sh \
          modules.d/95vduse-qcow2/vduse-stop.sh \
          dracut.conf.d/50-vduse-qcow2.conf; do
     [ -r "$SRC/$f" ] || die "缺少源文件：$SRC/$f"
@@ -83,9 +85,11 @@ done
 
 MODDIR=/usr/lib/dracut/modules.d/95vduse-qcow2
 install -d -m 755 "$MODDIR"
-install -m 755 "$SRC/modules.d/95vduse-qcow2/module-setup.sh" "$MODDIR/module-setup.sh"
-install -m 644 "$SRC/modules.d/95vduse-qcow2/vduse-start.sh"   "$MODDIR/vduse-start.sh"
-install -m 644 "$SRC/modules.d/95vduse-qcow2/vduse-stop.sh"    "$MODDIR/vduse-stop.sh"
+install -m 755 "$SRC/modules.d/95vduse-qcow2/module-setup.sh"   "$MODDIR/module-setup.sh"
+install -m 644 "$SRC/modules.d/95vduse-qcow2/vduse-cmdline.sh"   "$MODDIR/vduse-cmdline.sh"
+install -m 755 "$SRC/modules.d/95vduse-qcow2/vduse-start.sh"     "$MODDIR/vduse-start.sh"
+install -m 644 "$SRC/modules.d/95vduse-qcow2/vduse-finished.sh"  "$MODDIR/vduse-finished.sh"
+install -m 644 "$SRC/modules.d/95vduse-qcow2/vduse-stop.sh"      "$MODDIR/vduse-stop.sh"
 
 # --crypttab 把目标系统的 crypttab 作为模块资源带进构建机，
 # module-setup.sh 的 install() 会把它写到 initramfs 的 /etc/crypttab。
@@ -142,7 +146,9 @@ require_entry 'qemu-storage-daemon'                  'qemu-storage-daemon'
 require_entry '(^|/)vdpa$'                           'vdpa 工具'
 require_entry 'vduse\.ko'                            'vduse 内核模块'
 require_entry 'virtio_vdpa\.ko'                      'virtio_vdpa 内核模块'
-require_entry 'initqueue/50-vduse-start\.sh'          'initqueue hook'
+require_entry 'cmdline/95-vduse-cmdline\.sh'           'cmdline hook（动态注册 udev 规则）'
+require_entry 'usr/libexec/vduse-qcow2-start'          'udev 事件触发的启动脚本'
+require_entry 'usr/libexec/vduse-qcow2-finished'       '动态 initqueue finished 条件'
 require_entry 'pre-shutdown/50-vduse-stop\.sh'        'pre-shutdown hook'
 echo "initramfs 组件校验通过"
 

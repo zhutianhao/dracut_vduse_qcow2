@@ -1,16 +1,17 @@
 #!/bin/sh
-# initqueue hook：在 dracut 等待 root= 设备时，把 qcow2 经 vduse-blk
-# 导出成 virtio 块设备，让 dracut 后续的 sysroot.mount 能挂载它。
+# udev 事件触发的启动脚本：由 90-vduse-qcow2.rules 经
+#   initqueue --settled --unique --onetime
+# 排进 dracut-initqueue.service 后作为独立进程执行，与 70-luks.rules 的
+# RUN 机制一致；不再由 initqueue 每轮 source 轮询。
 #
-# 本文件被 source（不是执行），因此：
-#   - 用 return 而不是 exit；
-#   - 逻辑包在函数里，避免污染调用者的全局变量；
-#   - 只使用 /bin/sh 兼容语法（需要 bash 的 exec -a 时显式调用 /usr/bin/bash）。
+# $1 = udev 事件的 $env{DEVNAME}（承载分区设备节点）。
+# 本文件是执行（不是 source），因此可以用 exit；逻辑仍包在函数里避免
+# 污染全局变量，只使用 /bin/sh 兼容语法（exec -a 时显式调用 /usr/bin/bash）。
 
 command -v getarg >/dev/null 2>&1 || . /lib/dracut-lib.sh
 
 # warn / info / ismounted 由 dracut 的 base 与 fs-lib 模块提供。精简过的
-# initramfs 里万一没带，给出等价兜底，避免 hook 因函数未定义而中断启动。
+# initramfs 里万一没带，给出等价兜底，避免脚本因函数未定义而中断启动。
 if ! command -v warn >/dev/null 2>&1; then
     warn() { echo "vduse: WARN: $*" >&2; }
 fi
@@ -22,24 +23,16 @@ if ! command -v ismounted >/dev/null 2>&1; then
 fi
 
 vduse_qcow2_start() {
-    local enable host img hostfstype num_queues hostdev imgpath rootdev root retries \
-        luksdevs luksarg luksuuid wait_luks ready blk d
+    local eventdev host img hostfstype num_queues hostdev hostreal eventreal \
+        imgpath rootdev root retries blk
 
-    # 只有显式 rd.vduse.enable=1 才启用：镜像在普通虚拟机里启动时
-    # 不带这个参数，整套逻辑直接跳过。
-    enable=$(getarg rd.vduse.enable=) || enable=""
-    [ "$enable" = "1" ] || return 0
+    # cmdline hook 只在 rd.vduse.enable=1 且给了 rd.vduse.host= 时写这个标记。
+    [ -e /run/vduse/enabled ] || return 0
+    [ -e /run/vduse/started ] && return 0
+    [ -e /run/vduse/attempted ] && return 0
 
-    # initqueue 主循环会反复 source 本脚本。用一次性标记防止重复拉起后端
-    # （同名 vduse export 重复创建会失败，并留下僵死的 QSD）。
-    # 后续轮次什么都不做：设备出现后 udev 会按 70-luks.rules /
-    # systemd-cryptsetup-generator 生成的 unit 自行触发解密，dracut 的
-    # initqueue/finished/90-crypt.sh 负责等解密后的 dm 设备。
-    if [ -e /run/vduse/attempted ]; then
-        return 0
-    fi
     mkdir -p /run/vduse
-    : > /run/vduse/attempted
+    eventdev=$1
 
     host=$(getarg rd.vduse.host=) || host=""
     img=$(getarg rd.vduse.img=) || img=""
@@ -66,6 +59,7 @@ vduse_qcow2_start() {
         /dev/*) hostdev=$host ;;
         *)
             warn "vduse: 无法识别 rd.vduse.host=$host"
+            : > /run/vduse/attempted
             return 1
             ;;
     esac
@@ -74,9 +68,21 @@ vduse_qcow2_start() {
         [ -b "$hostdev" ] || hostdev=$(findfs "$host" 2>/dev/null) || hostdev=""
     fi
     if [ ! -b "$hostdev" ]; then
-        warn "vduse: 找不到承载分区 $host"
-        return 1
+        return 0
     fi
+
+    # udev 规则在 UUID= 时已按 ID_FS_UUID 过滤；其它 host 写法（以及
+    # 同一分区的 change 事件）在这里再比对一次，确保只响应承载分区。
+    if [ ! -b "$eventdev" ]; then
+        return 0
+    fi
+    hostreal=$(readlink -f "$hostdev") || hostreal=""
+    eventreal=$(readlink -f "$eventdev") || eventreal=""
+    if [ -z "$hostreal" ] || [ "$hostreal" != "$eventreal" ]; then
+        return 0
+    fi
+
+    : > /run/vduse/attempted
 
     # 1) 挂承载分区。特意用 /run/vduse/dataroot 而不是 /run/initramfs/...：
     #    /run/initramfs 是 dracut-shutdown 恢复 initramfs 镜像的专用目录，
@@ -143,24 +149,23 @@ vduse_qcow2_start() {
         return 1
     fi
 
-    # 4) 让 udev 把 qcow2 里的分区正式登记进 /dev/disk/by-*。
-    #
-    #    这是 vduse 方案的关键一步：块设备在 vdpa dev add 之后才动态出现，
-    #    晚于 udev 的 coldplug。内核发 add uevent 时 QSD 后端可能尚未完成
-    #    virtqueue 协商，blkid 读分区表/超级块失败 → 分区没扫出来、
-    #    ID_FS_UUID 没设上 → by-uuid 链接不建，依赖 udev 属性的规则
-    #    （60-persistent-storage.rules / 70-luks.rules）也不会命中。
-    #    udevadm settle 只等事件队列变空，不会重跑 blkid；必须主动
-    #    trigger --action=change 重新探测。链接建好后 udev 会按
-    #    70-luks.rules（或 systemd-cryptsetup-generator 生成的 unit）自行
-    #    触发解密，本脚本不介入解密流程。
-    #
-    #    **启用 LUKS 时 root= 的语义完全不同**：root=UUID=... 是解密后
-    #    文件系统的 UUID，在 initqueue 阶段根本不存在；initqueue 该等的是
-    #    LUKS 容器设备（rd.luks.uuid 对应的那块分区）。dracut 的
-    #    70crypt/parse-crypt.sh 往 initqueue/finished/90-crypt.sh 写的也是
-    #    等解密后的 dm 设备，解密由 systemd-cryptsetup 在 udev 事件后触发。
-    #    所以有 LUKS 参数时绝不能去等 root= 那个链接，否则必然死等。
+    # 4) 补一次分区重扫与 udev 重探测。
+    #    vdpa dev add 之后内核才发 add uevent，此时 QSD 后端可能刚完成
+    #    virtqueue 协商，blkid 读分区表/超级块会失败 → 没有 ID_FS_UUID、
+    #    不建 by-uuid 链接 → 70-luks.rules 与 generator 的 .device 依赖
+    #    都不命中。udevadm settle 只等队列变空，不会重跑 blkid，必须显式
+    #    重扫分区表并 trigger --action=change 重新探测。
+    #    这一步只负责「让 udev 拿到正确的设备属性」；解密由 udev 按
+    #    70-luks.rules / systemd-cryptsetup-generator 生成的 unit 自行触发，
+    #    root= 与解密后 dm 设备由 dracut 自己的 finished hooks 等待。
+    sleep 1
+    for blk in /sys/block/vd*; do
+        [ -e "$blk" ] || continue
+        blockdev --rereadpt "/dev/${blk##*/}" >/dev/null 2>&1 || true
+    done
+    udevadm trigger --action=change --subsystem-match=block >/dev/null 2>&1 || true
+    udevadm settle >/dev/null 2>&1 || true
+
     root=$(getarg root=) || root=""
     # getcmdline 会把 /etc/cmdline.d/*.conf 与 /proc/cmdline 拼在一起，
     # getarg 可能返回多个匹配值；只取第一个词，避免整串被当成 UUID。
@@ -172,89 +177,10 @@ vduse_qcow2_start() {
         /dev/*) rootdev=${root#block:} ;;
     esac
 
-    # 收集 LUKS 容器设备。rd.luks.uuid=luks-<uuid> 里的 uuid 是 crypto_LUKS
-    # 容器的 ID_FS_UUID（blkid 看到的 UUID），对应 /dev/disk/by-uuid/；
-    # rd.luks.partuuid 对应 /dev/disk/by-partuuid/。映射名前缀 luks- 与
-    # keysource: 都要剥掉，与 70crypt/parse-crypt.sh 的处理一致。
-    luksdevs=""
-    for luksarg in $(getargs rd.luks.uuid); do
-        luksarg=${luksarg#keysource:}
-        luksuuid=${luksarg##luks-}
-        [ -n "$luksuuid" ] || continue
-        luksdevs="$luksdevs /dev/disk/by-uuid/$luksuuid"
-    done
-    for luksarg in $(getargs rd.luks.partuuid); do
-        luksarg=${luksarg#keysource:}
-        luksuuid=${luksarg##luks-}
-        [ -n "$luksuuid" ] || continue
-        luksdevs="$luksdevs /dev/disk/by-partuuid/$luksuuid"
-    done
-    luksdevs=${luksdevs# }   # 去掉拼接留下的前导空格，告警输出更干净
-    wait_luks=0
-    [ -n "$luksdevs" ] && wait_luks=1
-
-    # 给内核一点时间完成设备注册与分区扫描；若 add 时后端未就绪导致分区
-    # 扫描失败，内核不会自动重试，这里用 BLKRRPART 显式重扫一次。
-    sleep 1
-    for blk in /sys/block/vd*; do
-        [ -e "$blk" ] || continue
-        blockdev --rereadpt "/dev/${blk##*/}" >/dev/null 2>&1 || true
-    done
-
-    # 重跑 udev 规则：让 blkid 重新探测、建 /dev/disk/by-* 链接。
-    # 加密时 udev 会据此命中 70-luks.rules / 激活解密 unit 的 .device 依赖，
-    # 弹出密码提示；本脚本不主动 start 任何 systemd-cryptsetup 服务。
-    udevadm trigger --action=change --subsystem-match=block >/dev/null 2>&1 || true
-    udevadm settle >/dev/null 2>&1 || true
-
-    retries=60
-    ready=0
-    while [ "$retries" -gt 0 ]; do
-        ready=0
-        if [ "$wait_luks" -eq 1 ]; then
-            for d in $luksdevs; do
-                if [ -e "$d" ]; then ready=1; break; fi
-            done
-            # 解密已经开始（dm 设备出现）同样算达成
-            if [ "$ready" -eq 0 ]; then
-                for d in /dev/mapper/luks-*; do
-                    if [ -e "$d" ]; then ready=1; break; fi
-                done
-            fi
-        else
-            if [ -z "$rootdev" ] || [ -e "$rootdev" ]; then ready=1; fi
-        fi
-        [ "$ready" -eq 1 ] && break
-
-        udevadm settle >/dev/null 2>&1 || true
-        # 每 6 轮再触发一次。每轮都 trigger 会让事件队列始终非空，
-        # dracut-initqueue.sh 的 "settle --timeout=0 || continue" 会空转。
-        [ $((retries % 6)) -eq 0 ] \
-            && udevadm trigger --action=change --subsystem-match=block >/dev/null 2>&1 \
-            || true
-        sleep 0.5
-        retries=$((retries - 1))
-    done
-
-    if [ "$ready" -eq 0 ]; then
-        if [ "$wait_luks" -eq 1 ]; then
-            warn "vduse: LUKS 容器链接 $luksdevs 仍未出现，initqueue 会继续等"
-        else
-            warn "vduse: $rootdev 仍未出现，initqueue 会继续等待"
-        fi
-        warn "vduse: 应急手动执行：udevadm trigger --action=change --subsystem-match=block; udevadm settle"
-        warn "vduse: 并检查 lsblk -f / cat /etc/crypttab"
-        lsblk -f 2>/dev/null >&2 || true
-    fi
-
+    # finished gate 只认这个标记；其它等待由 dracut 负责。
     : > /run/vduse/started
-    if [ "$wait_luks" -eq 1 ]; then
-        info "vduse: qcow2 已导出，等待 udev 触发解密（root=$rootdev 解锁后出现）"
-    else
-        info "vduse: qcow2 已导出，root=$rootdev"
-    fi
+    info "vduse: qcow2 已导出，root=$rootdev（等待 udev 触发解密）"
     return 0
 }
 
-vduse_qcow2_start
-unset -f vduse_qcow2_start
+vduse_qcow2_start "$@"
