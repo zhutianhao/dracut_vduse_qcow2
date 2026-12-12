@@ -19,9 +19,12 @@ check() {
 
 # called by dracut
 depends() {
-    # base     : 提供 cmdline hook 点与 /sbin/initqueue 之外的基础工具
-    # initqueue: 提供 /sbin/initqueue（udev RUN 用 --settled 排进它的队列）
+    # base     : 提供 cmdline hook 点与基础工具
+    # initqueue: 提供 initqueue/finished 目录与 dracut-initqueue.service
+    #            （dracut 自己的 devexists-*.sh / 90-crypt.sh 也需要它）
     # shutdown : 提供 pre-shutdown hook 点，并把 86shutdown/shutdown.sh 装进来
+    # systemd 侧由 99-systemd.rules 的 TAG+="systemd" 与 systemd-udevd
+    # 处理 SYSTEMD_WANTS，Fedora 的 systemd 模块必然在，不必显式 depends。
     echo "base initqueue shutdown"
 }
 
@@ -41,16 +44,18 @@ installkernel() {
 # called by dracut
 install() {
     inst_multiple qemu-storage-daemon vdpa bash mount umount blkid findfs \
-        udevadm modprobe sleep grep cat tr readlink cp
-    # 可选工具：blockdev 重扫分区表、lsblk 打印诊断。
-    # 不额外装 systemctl：解密由 udev 自行触发，本模块不介入。
-    inst_multiple -o blockdev lsblk
+        udevadm modprobe sleep grep cat tr cp
+    # 可选工具：blockdev 重扫分区表、lsblk 打印诊断、systemctl 便于
+    # emergency shell 里查 unit 状态（systemd 模块本身也会装）。
+    inst_multiple -o blockdev lsblk systemctl
 
     # cmdline：在 systemd-udevd 启动前按 rd.vduse.host 动态写 udev 规则，
-    # 并注册 initqueue/finished 条件。启动脚本不再挂在 initqueue 上轮询，
-    # 而是由规则的 RUN 经 initqueue --settled 排进 dracut-initqueue.service
-    # 执行，与 70crypt/parse-crypt.sh 生成 70-luks.rules 的机制一致。
+    # 并注册 initqueue/finished 条件。规则的 TAG+="systemd" 与
+    # ENV{SYSTEMD_WANTS}+= 让承载分区的 .device unit 拉起下面的
+    # vduse-qcow2.service，与 systemd-cryptsetup-generator 给 device unit
+    # 加 Wants 触发解密 unit 的机制一致；不经过 initqueue --settled。
     inst_hook cmdline 95 "$moddir/vduse-cmdline.sh"
+    inst_simple "$moddir/vduse-qcow2.service" "$systemdsystemunitdir/vduse-qcow2.service"
     inst_simple "$moddir/vduse-start.sh" /usr/libexec/vduse-qcow2-start
     inst_simple "$moddir/vduse-finished.sh" /usr/libexec/vduse-qcow2-finished
     # inst_simple 不保证可执行位（dracut-install 的实现有差异），显式赋权。

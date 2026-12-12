@@ -1,0 +1,17 @@
+[Unit]
+Description=VDUSE qcow2 root backend (qemu-storage-daemon)
+DefaultDependencies=no
+ConditionPathExists=/run/vduse/enabled
+After=systemd-udevd.service
+Before=cryptsetup.target initrd-root-device.target
+Conflicts=shutdown.target emergency.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStart=/usr/libexec/vduse-qcow2-start
+StandardInput=null
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=0

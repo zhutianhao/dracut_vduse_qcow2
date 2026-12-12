@@ -1,10 +1,14 @@
 #!/bin/sh
-# udev 事件触发的启动脚本：由 90-vduse-qcow2.rules 经
-#   initqueue --settled --unique --onetime
-# 排进 dracut-initqueue.service 后作为独立进程执行，与 70-luks.rules 的
-# RUN 机制一致；不再由 initqueue 每轮 source 轮询。
+# vduse-qcow2.service 的 ExecStart：由 90-vduse-qcow2.rules 的
+#   TAG+="systemd", ENV{SYSTEMD_WANTS}+="vduse-qcow2.service"
+# 让承载分区的 .device unit 拉起，systemd 在自己的 cgroup 里执行本脚本。
+# 既不由 initqueue 每轮 source 轮询，也不经过 initqueue --settled 的 job 队列。
 #
-# $1 = udev 事件的 $env{DEVNAME}（承载分区设备节点）。
+# 无命令行参数：承载分区从 rd.vduse.host= 自己解析（udev 规则只在 UUID=
+# 时按 ID_FS_UUID 精确筛选）。幂等由 systemd（已 active 的 unit 不重复
+# start）与 /run/vduse/started 共同保证，失败时 unit 变 failed，后续
+# SYSTEMD_WANTS 事件会重新排队重试。
+#
 # 本文件是执行（不是 source），因此可以用 exit；逻辑仍包在函数里避免
 # 污染全局变量，只使用 /bin/sh 兼容语法（exec -a 时显式调用 /usr/bin/bash）。
 
@@ -23,16 +27,14 @@ if ! command -v ismounted >/dev/null 2>&1; then
 fi
 
 vduse_qcow2_start() {
-    local eventdev host img hostfstype num_queues hostdev hostreal eventreal \
+    local host img hostfstype num_queues hostdev dev \
         imgpath rootdev root retries blk
 
     # cmdline hook 只在 rd.vduse.enable=1 且给了 rd.vduse.host= 时写这个标记。
     [ -e /run/vduse/enabled ] || return 0
     [ -e /run/vduse/started ] && return 0
-    [ -e /run/vduse/attempted ] && return 0
 
     mkdir -p /run/vduse
-    eventdev=$1
 
     host=$(getarg rd.vduse.host=) || host=""
     img=$(getarg rd.vduse.img=) || img=""
@@ -59,30 +61,27 @@ vduse_qcow2_start() {
         /dev/*) hostdev=$host ;;
         *)
             warn "vduse: 无法识别 rd.vduse.host=$host"
-            : > /run/vduse/attempted
             return 1
             ;;
     esac
-    if [ ! -b "$hostdev" ]; then
+    # SYSTEMD_WANTS 命中说明承载分区的 .device unit 已经 active，但
+    # by-uuid 链接与设备节点可能还在 udev 队列里 settle；短循环等就绪。
+    # 非 UUID= 写法时规则不加过滤，每个块设备事件都会拉起 unit，这里
+    # 解析出的 hostdev 就是唯一的判定依据。
+    retries=20
+    while [ "$retries" -gt 0 ] && [ ! -b "$hostdev" ]; do
         udevadm settle >/dev/null 2>&1 || true
-        [ -b "$hostdev" ] || hostdev=$(findfs "$host" 2>/dev/null) || hostdev=""
-    fi
+        if [ ! -b "$hostdev" ]; then
+            dev=$(findfs "$host" 2>/dev/null) || dev=""
+            [ -n "$dev" ] && hostdev=$dev
+        fi
+        sleep 0.5
+        retries=$((retries - 1))
+    done
     if [ ! -b "$hostdev" ]; then
-        return 0
+        warn "vduse: 承载分区 $host 未就绪"
+        return 1
     fi
-
-    # udev 规则在 UUID= 时已按 ID_FS_UUID 过滤；其它 host 写法（以及
-    # 同一分区的 change 事件）在这里再比对一次，确保只响应承载分区。
-    if [ ! -b "$eventdev" ]; then
-        return 0
-    fi
-    hostreal=$(readlink -f "$hostdev") || hostreal=""
-    eventreal=$(readlink -f "$eventdev") || eventreal=""
-    if [ -z "$hostreal" ] || [ "$hostreal" != "$eventreal" ]; then
-        return 0
-    fi
-
-    : > /run/vduse/attempted
 
     # 1) 挂承载分区。特意用 /run/vduse/dataroot 而不是 /run/initramfs/...：
     #    /run/initramfs 是 dracut-shutdown 恢复 initramfs 镜像的专用目录，
@@ -177,9 +176,10 @@ vduse_qcow2_start() {
         /dev/*) rootdev=${root#block:} ;;
     esac
 
-    # finished gate 只认这个标记；其它等待由 dracut 负责。
+    # finished gate 只认这个标记；其它等待由 dracut 负责。unit 的
+    # Before=initrd-root-device.target 是 systemd 侧的等价顺序保证。
     : > /run/vduse/started
-    info "vduse: qcow2 已导出，root=$rootdev（等待 udev 触发解密）"
+    info "vduse: qcow2 已导出，root=$rootdev（解密由 systemd 自行触发）"
     return 0
 }
 

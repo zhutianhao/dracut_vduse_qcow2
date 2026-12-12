@@ -33,7 +33,7 @@ QEMU 里只做初始安装、不做用户设置，这份"未初始化"的 qcow2 
 | 首次引导 | 下载与内核版本绑定的 **initrd 增量包**，GRUB 写两个 `initrd` | **不需要增量包**，直接生成一份完整 initramfs，GRUB 只写一个 `initrd` |
 | `root=` | 指**承载 qcow2 的物理分区**（initrd 第一阶段挂到 `/root`） | 指 **qcow2 内部的根分区**（dracut 最终要 `switch_root` 进去的设备） |
 | 物理分区 / 真实根 | `root=` / `realroot=` 两个参数 | `rd.vduse.host=` / `root=` 两个参数 |
-| 启动脚本触发 | `boot=qemu-vda`，由 `/init` source | `rd.vduse.enable=1` + `rd.vduse.host=`，cmdline hook 动态注册 udev 规则，承载分区 add 事件经 `initqueue --settled` 触发 |
+| 启动脚本触发 | `boot=qemu-vda`，由 `/init` source | `rd.vduse.enable=1` + `rd.vduse.host=`，cmdline hook 动态注册 udev 规则，承载分区的 `.device` unit 经 `SYSTEMD_WANTS` 拉起 `vduse-qcow2.service` |
 | 模块与依赖 | 手工拷贝 `.ko`、`modules.*` 索引、动态库，还要补 cpio 目录条目 | `instmods` 按 `modules.dep` 自动解析，`inst_multiple` 自动带动态库 |
 | 关机保护 | 自建 `exitrd.service` + `exitrd_shutdown.sh` 手工解包 initrd | dracut 原生 `pre-shutdown` hook + `dracut-shutdown.service` |
 | resume 配置 | `/etc/initramfs-tools/conf.d/resume` | cmdline 的 `resume=`（dracut 只在带该参数时尝试恢复） |
@@ -50,8 +50,8 @@ flowchart LR
     A[真机固件 / GRUB2] --> B[dracut initramfs]
     B --> C[cmdline hook 读 rd.vduse.host=<br/>写 90-vduse-qcow2.rules + finished gate]
     C --> D[systemd-udevd 启动<br/>udev 事件触发]
-    D --> E[承载分区 add 事件<br/>ID_FS_UUID 匹配]
-    E --> F[initqueue --settled<br/>执行 vduse-qcow2-start]
+    D --> E[承载分区 add 事件<br/>ID_FS_UUID 匹配<br/>TAG+=systemd]
+    E --> F[SYSTEMD_WANTS 给 .device unit 加 Wants<br/>systemd 启动 vduse-qcow2.service]
     F --> G[挂承载分区 → 起 QSD<br/>vduse-blk 导出 qcow2]
     G --> H[vdpa dev add → /dev/vda 及分区<br/>change 重跑 blkid 建 by-* 链接]
     H --> I{启用了 LUKS？}
@@ -108,11 +108,11 @@ sudo bash install.sh
 
 | 动作 | 位置 |
 | --- | --- |
-| 安装 dracut 模块 | `/usr/lib/dracut/modules.d/95vduse-qcow2/`（module-setup.sh、vduse-cmdline.sh、vduse-start.sh、vduse-finished.sh、vduse-stop.sh） |
+| 安装 dracut 模块 | `/usr/lib/dracut/modules.d/95vduse-qcow2/`（module-setup.sh、vduse-cmdline.sh、vduse-start.sh、vduse-finished.sh、vduse-qcow2.service、vduse-stop.sh） |
 | 写 dracut 配置 | `/etc/dracut.conf.d/50-vduse-qcow2.conf`（`add_dracutmodules+=" vduse-qcow2 "`） |
 | 确认关机服务 | `systemctl enable dracut-shutdown.service`（Fedora 默认已启用） |
 | 重建 initramfs | `dracut -f --kver $(uname -r)` → `/boot/initramfs-<kver>.img` |
-| 校验产物 | `lsinitrd` 确认 QSD、vdpa、三个 `.ko`、cmdline hook、`/usr/libexec/vduse-qcow2-start` 与 finished 条件都在里面 |
+| 校验产物 | `lsinitrd` 确认 QSD、vdpa、三个 `.ko`、cmdline hook、`vduse-qcow2.service`、`/usr/libexec/vduse-qcow2-start` 与 finished 条件都在里面 |
 
 模块默认**不会**打进普通 initramfs（`check()` 返回 255），只有配置文件显式列出才包含；运行时还要 cmdline 同时带 `rd.vduse.enable=1` 与 `rd.vduse.host=` 才会注册 udev 规则、触发后端。所以**同一份 qcow2 在普通 QEMU 虚拟机里启动完全不受影响**，不会去找 vduse 设备。
 
@@ -264,7 +264,7 @@ Fedora 加密安装后，qcow2 内的布局是 `EFI + /boot(ext4) + crypto_LUKS 
 
 启动顺序：
 
-1. `cmdline/95-vduse-cmdline.sh` 按 `rd.vduse.host=UUID=…` 写 `/etc/udev/rules.d/90-vduse-qcow2.rules`；承载分区的 `add` 事件命中 `ENV{ID_FS_UUID}` 后，规则用 `initqueue --settled --unique --onetime` 把 `/usr/libexec/vduse-qcow2-start` 排进 `dracut-initqueue.service` 执行（与 `70-luks.rules` 的 `RUN` 机制相同）；
+1. `cmdline/95-vduse-cmdline.sh` 按 `rd.vduse.host=UUID=…` 写 `/etc/udev/rules.d/90-vduse-qcow2.rules`；承载分区的 `add` 事件命中 `ENV{ID_FS_UUID}` 后，规则的 `TAG+="systemd"` + `ENV{SYSTEMD_WANTS}+="vduse-qcow2.service"` 给该 `.device` unit 加 Wants，systemd 启动 `vduse-qcow2.service` 执行 `/usr/libexec/vduse-qcow2-start`（与 `systemd-cryptsetup-generator` 触发解密 unit 的机制相同）；
 2. 启动脚本挂承载分区、起 QSD、`vdpa dev add`，内核出现 `/dev/vda3`；随后 `blockdev --rereadpt` 加 `udevadm trigger --action=change --subsystem-match=block` 让 blkid 重新探测并建 `/dev/disk/by-uuid/<LUKS UUID>` 链接；
 3. udev 在设备就绪后自行触发解密：`70-luks.rules` 的 `RUN` 规则或 `systemd-cryptsetup-generator` 依据 `/etc/crypttab` 生成的 unit 被 `dev-disk-by\x2duuid-<LUKS UUID>.device` 激活，真机弹出密码提示。启动脚本 **不需要** 主动点火；
 4. 解锁后 `/dev/mapper/luks-…` 出现，udev 为其中的 btrfs 建 `/dev/disk/by-uuid/<root UUID>`，`parse-root.sh` 的 `devexists-*.sh` 与 `parse-crypt.sh` 的 `90-crypt.sh` 同时通过；
@@ -276,7 +276,7 @@ Fedora 加密安装后，qcow2 内的布局是 `EFI + /boot(ext4) + crypto_LUKS 
 
 设备就绪后 udev 会自行走完解密流程，启动脚本只负责把 `/dev/disk/by-uuid/<LUKS UUID>` 链接建出来，不重放 `--action=add`、不 `systemctl daemon-reload`、也不 `systemctl start` 解密服务。
 
-两条触发路径都由 udev 驱动：`70crypt/parse-crypt.sh` 生成的 `70-luks.rules` 里 `RUN+="… systemctl start systemd-cryptsetup@…"`（`crypttab_contains "$luksid"` 为真时会被跳过），或 systemd 自带的 `systemd-cryptsetup-generator` 依据 `/etc/crypttab` 生成的 `systemd-cryptsetup@<映射名>.service`（`Requires=dev-disk-by\x2duuid-<LUKS UUID>.device`）。
+两条触发路径都由 udev 驱动：`70crypt/parse-crypt.sh` 在 `DRACUT_SYSTEMD=1` 时生成的 `70-luks.rules` 里 `RUN+="<initqueue> --settled … systemctl start systemd-cryptsetup@…"`（`crypttab_contains "$luksid"` 为真时整条规则会被跳过），或 systemd 自带的 `systemd-cryptsetup-generator` 依据 `/etc/crypttab` 生成的 `systemd-cryptsetup@<映射名>.service`（`Requires=dev-disk-by\x2duuid-<LUKS UUID>.device`，由 device unit 的 Wants 直接拉起）。注意前者**仍用 `initqueue --settled`**，但队列里排的只是 `systemctl start`，真正干活的始终是 systemd unit；后者则完全不经 initqueue。本方案的 `SYSTEMD_WANTS` 走的是后者这条路径，详见第 7 节。
 
 > 实测坑：开了 `rd.debug loglevel=7` 后控制台会不停刷警告，密码提示被刷掉看不见，看起来像「卡在 `90-crypt.sh` 不解密」，实际输入密码就能正常解锁。调试加密启动项时先去掉 `rd.debug`（或降低 `loglevel`），别急着加点火逻辑。
 
@@ -341,7 +341,7 @@ UEFI 且开启 Secure Boot 的宿主若不接受 `linux` / `initrd`，换成 `li
 | `rd.vduse.img=/fedora_img/fedora.qcow2` | 镜像相对该物理分区根目录的路径 |
 | `rd.vduse.hostfstype=ntfs3` | 可选，承载分区是 NTFS 时指定；默认 `auto` |
 | `rd.vduse.num_queues=4` | 可选，vduse 多队列数，默认 `1` |
-| `rd.retry=60` | 可选，initqueue 等待上限（默认 180）；finished gate 只等后端导出，QSD 由 udev 事件拉起 |
+| `rd.retry=60` | 可选，initqueue 等待上限（默认 180）；finished gate 只等后端导出，QSD 由 `vduse-qcow2.service` 拉起 |
 | `rd.debug` / `rd.break=cmdline` / `rd.break=initqueue` | 调试：打印详细日志 / 在 cmdline hook 前 / 在 initqueue 前进 emergency shell |
 
 放在 NTFS 分区与 Windows 共存时，模块已经用 `instmods ntfs3` 把内核 NTFS 驱动打进 initramfs，加 `rd.vduse.hostfstype=ntfs3` 即可；老内核没有 ntfs3 时才需要 `ntfs-3g`（`rd.vduse.hostfstype=ntfs-3g`）。
@@ -359,20 +359,35 @@ dracut-cmdline.service → dracut-pre-udev.service → systemd-udevd
 → dracut-pre-pivot.service → initrd-switch-root
 ```
 
-本模块**不用 initqueue 轮询**，而是「cmdline hook 动态注册 udev 规则 → 事件触发」，与 `70crypt/parse-crypt.sh` 生成 `70-luks.rules` 的机制一致：
+本模块**不用 initqueue 轮询**，而是「cmdline hook 动态注册 udev 规则 → systemd unit」，与 `systemd-cryptsetup-generator` 给 device unit 加 Wants 触发解密 unit 的机制同构。
+
+#### 为什么用 systemd unit，而不是 initqueue --settled
+
+`/sbin/initqueue` 做的事很简单：把命令写成 `$hookdir/initqueue/settled/<job>.sh`，由 `dracut-initqueue.service` 里的 `dracut-initqueue.sh` 主循环在 `udevadm settle --timeout=0` 返回后 source 执行。它只是一层 job 队列，没有状态机、依赖图或失败语义：
+
+| | `initqueue --settled` 排裸脚本 | systemd unit（本方案） |
+| --- | --- | --- |
+| 状态 | `initqueue/settled/*.sh` 里一段被 source 的 shell，结果只在日志里 | `active` / `failed`；`systemctl status vduse-qcow2.service`、`journalctl -u`、`StandardOutput=journal+console` |
+| 顺序 | 与 `systemd-cryptsetup@.service` 没有依赖边，只能靠 `/run/vduse/started` + finished gate 带外同步 | `Before=cryptsetup.target initrd-root-device.target`，接入 systemd 启动事务图 |
+| 生命周期 | 在 `dracut-initqueue.service` 的 cgroup 里跑，fork 出去的 QSD 归属不清 | 自己的 cgroup；`Type=oneshot` + `RemainAfterExit=yes` + `KillMode=process` 明确让 QSD 存活 |
+| 幂等 / 重试 | 靠 `--unique --onetime --name` 与标记文件去重，失败只能等下一次事件重新排队 | `systemctl start` 对已 active 的 unit 是 no-op；failed 后后续 `SYSTEMD_WANTS` 事件可重新拉起 |
+| 循环依赖 | `dracut-initqueue.sh` 一旦 `check_finished` 成立就 `break`，`initqueue/settled/` 里未执行的 job 再没机会 | systemd 事务调度，与 initqueue 循环是否还活着无关 |
+
+上游 `70crypt` 的 systemd 分支**同样保留 `--settled`**（`RUN+="<initqueue> --settled … systemctl start systemd-cryptsetup@….service"`），只是为了等 udev 队列 settle；差别在于**执行层是 unit**。Fedora 加密安装的常见路径（`/etc/crypttab` 已有条目、`crypttab_contains` 为真）连这条规则都不生成，完全靠 generator 给 device unit 加 Wants —— 本方案照搬这条，连 `--settled` 也省掉。
 
 1. **`cmdline/95-vduse-cmdline.sh`**：`dracut-cmdline.service` 阶段执行，早于 `systemd-udevd`。仅在 `rd.vduse.enable=1` 且给了 `rd.vduse.host=` 时：
-   - 写 `/etc/udev/rules.d/90-vduse-qcow2.rules`，形如 `ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="<host UUID>", RUN+="<initqueue> --settled --unique --onetime --name vduse-host-%k /usr/libexec/vduse-qcow2-start $env{DEVNAME}"`。`host` 用 `UUID=` 时按 `ID_FS_UUID` 精确筛选；`LABEL=` / `PARTUUID=` / `/dev/...` 或非法 UUID 时不加过滤，由启动脚本比对设备节点兜底。
-   - 把 `/usr/libexec/vduse-qcow2-finished` 复制到 `initqueue/finished/50-vduse-finished.sh`，只在本启动项注册 finished 条件，并写 `/run/vduse/enabled`。
+   - 写 `/etc/udev/rules.d/90-vduse-qcow2.rules`，形如 `ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="<host UUID>", TAG+="systemd", ENV{SYSTEMD_WANTS}+="vduse-qcow2.service"`。`host` 用 `UUID=` 时按 `ID_FS_UUID` 精确筛选；`LABEL=` / `PARTUUID=` / `/dev/...` 或非法 UUID 时不加过滤，由启动脚本自己解析 `rd.vduse.host` 并等该设备就绪。
+   - 把 `/usr/libexec/vduse-qcow2-finished` 复制到 `initqueue/finished/50-vduse-finished.sh`，只在本启动项注册 finished 条件，并写 `/run/vduse/enabled`（unit 的 `ConditionPathExists` 也认它）。
 
-   `RUN` 不直接干慢活：`initqueue --settled --unique --onetime` 把工作排到 udev 事件队列 settle 之后，由 `dracut-initqueue.service`（systemd 侧）执行，`--unique --onetime` 防止同一设备重复拉起后端。
-2. **`/usr/libexec/vduse-qcow2-start`**：收到事件设备 `$env{DEVNAME}` 后，先用 `readlink -f` 与 `rd.vduse.host=` 指定的设备比对，匹配才继续：挂承载分区 → `modprobe vduse` → 起 `qemu-storage-daemon`（`vduse-blk` export）→ `vdpa dev add` → `blockdev --rereadpt` 重扫分区表 → **`udevadm trigger --action=change --subsystem-match=block` 重跑 blkid** → 写 `/run/vduse/started`。
+   `TAG+="systemd"` 让 systemd-udevd 为该块设备建 `.device` unit，`ENV{SYSTEMD_WANTS}+=` 给这个 device unit 加 Wants；设备一 active，systemd 就启动 `vduse-qcow2.service`。规则里没有 `RUN`，udev worker 不执行任何外部命令。
+2. **`vduse-qcow2.service`**：`Type=oneshot`、`RemainAfterExit=yes`、`KillMode=process`、`DefaultDependencies=no`、`TimeoutStartSec=0`，`ExecStart=/usr/libexec/vduse-qcow2-start`。`RemainAfterExit` + `KillMode=process` 是关键——脚本把 QSD fork 到后台后自己退出，unit 保持 active，cgroup 不会被清理，QSD 才能继续服务 I/O；`Before=initrd-root-device.target` 让 root 设备就绪点不会越过后端。
+3. **`/usr/libexec/vduse-qcow2-start`**：无命令行参数，从 `rd.vduse.host=` 解析承载分区（`label_uuid_to_dev` / `findfs`，短循环等节点就绪）：挂承载分区 → `modprobe vduse` → 起 `qemu-storage-daemon`（`vduse-blk` export）→ `vdpa dev add` → `blockdev --rereadpt` 重扫分区表 → **`udevadm trigger --action=change --subsystem-match=block` 重跑 blkid** → 写 `/run/vduse/started`。
 
-   这一步不能只 `udevadm settle`：vduse 的 virtio 块设备在 `vdpa dev add` 之后才出现，晚于 udev coldplug；内核发 `add` uevent 时 QSD 后端可能尚未完成 virtqueue 协商，blkid 读分区表/超级块失败，链接就建不出来，之后也不会有第二个 uevent 重跑规则。加密时更要命——`70-luks.rules` 也依赖同一批 udev 属性，规则不命中就永远不弹密码提示。
+   这一步不能只 `udevadm settle`：vduse 的 virtio 块设备在 `vdpa dev add` 之后才出现，晚于 udev coldplug；内核发 `add` uevent 时 QSD 后端可能尚未完成 virtqueue 协商，blkid 读分区表/超级块失败，链接就建不出来，之后也不会有第二个 uevent 重跑规则。加密时更要命——`70-luks.rules` 与 generator 的 `.device` 依赖都依赖同一批 udev 属性，规则不命中就永远不弹密码提示。
 
-   **LUKS 场景没有额外步骤**：容器链接建好后 udev 会自行触发解密（`70-luks.rules` 或 `/etc/crypttab` 生成的 unit），脚本不重放 `add` 事件、不 `daemon-reload`、不 `systemctl start`；`initqueue/finished/90-crypt.sh` 由 dracut 自己负责等 `/dev/mapper/luks-*`。
-3. **`initqueue/finished/50-vduse-finished.sh`**（动态注册）：只检查 `/run/vduse/started`，后端没起来就返回 1 让 initqueue 继续等；成功后 dracut 移除该条件。`devexists-*.sh` 与 `90-crypt.sh` 照常等 `root=` 与解密后的 dm 设备。
-4. **`pre-shutdown/50-vduse-stop.sh`**：关机时 `86shutdown/shutdown.sh` 在 `killall` / `umount` 之前 source，先 `vdpa dev del` 再优雅停 QSD 并 `sync`，保证 qcow2 落盘。
+   **LUKS 场景没有额外步骤**：容器链接建好后 udev/systemd 会自行触发解密（`70-luks.rules` 或 `/etc/crypttab` 生成的 unit），脚本不重放 `add` 事件、不 `daemon-reload`、不 `systemctl start` 解密服务；`initqueue/finished/90-crypt.sh` 由 dracut 自己负责等 `/dev/mapper/luks-*`。
+4. **`initqueue/finished/50-vduse-finished.sh`**（动态注册）：只检查 `/run/vduse/started`，后端没起来就返回 1 让 initqueue 继续等；成功后 dracut 移除该条件。这是 dracut 侧的兜底，与 unit 的 `Before=` 互补。`devexists-*.sh` 与 `90-crypt.sh` 照常等 `root=` 与解密后的 dm 设备。
+5. **`pre-shutdown/50-vduse-stop.sh`**：关机时 `86shutdown/shutdown.sh` 在 `killall` / `umount` 之前 source，先 `vdpa dev del` 再优雅停 QSD 并 `sync`，保证 qcow2 落盘。
 
 QSD 的 `argv[0]` 被 `exec -a` 设成 `@qemu-storage-daemon`：`@` 前缀是 systemd 的约定，switch-root 与 shutdown 的 killall 会跳过这类进程，后端才能活到真实系统里继续处理 I/O。
 
@@ -444,10 +459,13 @@ ls -l /dev/vduse/control /dev/vduse/vduse-disk0
 vdpa dev show
 lsblk -f                               # /dev/vda 及其分区是否出现；加密时看 crypto_LUKS
 ls -l /dev/disk/by-uuid/               # LUKS 容器 / 解密后 btrfs 的链接各在哪
-cat /etc/udev/rules.d/90-vduse-qcow2.rules   # cmdline hook 有没有按 host UUID 生成规则
+cat /etc/udev/rules.d/90-vduse-qcow2.rules   # 有没有 TAG+=systemd 与 SYSTEMD_WANTS
 cat /run/vduse/enabled                 # 有内容说明 cmdline hook 注册过
+systemctl status vduse-qcow2.service   # unit 是 active / failed / not found？
+journalctl -u vduse-qcow2.service      # unit 的 stdout/stderr（ExecStart 全过程）
+udevadm info --query=property --name=<承载分区> | grep -E 'ID_FS_UUID|SYSTEMD_WANTS|TAGS'
 ls -l /var/lib/dracut/hooks/initqueue/finished/50-vduse-finished.sh
-cat /run/vduse/started                 # 标记存在说明事件脚本执行完了
+cat /run/vduse/started                 # 标记存在说明 ExecStart 执行完了
 cat /etc/crypttab                      # 加密时必须有；没有就回第 4 节用 --crypttab 重建
 cat /etc/udev/rules.d/70-luks.rules    # 看有没有 systemctl start 的 RUN 规则
 systemctl list-units 'dev-disk-by*' --all | grep <LUKS UUID>   # .device unit 状态
@@ -458,10 +476,12 @@ lsinitrd /boot/initramfs-$(uname -r).img | grep -E 'systemd-cryptsetup|parse-cry
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 后端完全没启动、`/dev/vda` 不出现 | cmdline 没注册规则：确认 `rd.vduse.enable=1` 与 `rd.vduse.host=`、`/etc/udev/rules.d/90-vduse-qcow2.rules`、`/run/vduse/enabled`；用 `udevadm info --query=property --name=<承载分区>` 核对 `ID_FS_UUID` 是否与规则一致；`/usr/libexec/vduse-qcow2-start` 是否可执行 |
+| 后端完全没启动、`/dev/vda` 不出现 | 先看 `systemctl status vduse-qcow2.service` 与 `journalctl -u vduse-qcow2.service`；再确认 `rd.vduse.enable=1` 与 `rd.vduse.host=`、`/etc/udev/rules.d/90-vduse-qcow2.rules`、`/run/vduse/enabled`；用 `udevadm info --query=property --name=<承载分区>` 核对 `ID_FS_UUID` 与 `SYSTEMD_WANTS`，`/usr/libexec/vduse-qcow2-start` 是否可执行 |
+| `Unit vduse-qcow2.service not found` / `failed` | 前者是 unit 没装进 initramfs（`lsinitrd \| grep vduse-qcow2.service`）；后者看 `journalctl -u`，修好后 `systemctl start vduse-qcow2.service` 手工重试，或再触发一次 `udevadm trigger --action=change --subsystem-match=block` |
 | `/dev/vduse/control` 不存在 | 内核没启用 `CONFIG_VDUSE`；`modinfo vduse`；initramfs 里 `vduse.ko` 是否被打进（注意 `hostonly=''`） |
 | `vdpa dev add` 失败 | `vdpa.ko` / `virtio_vdpa.ko` 缺失或依赖没解析；`dmesg | grep -i vdpa` |
-| initqueue 超时、"does not exist" | `root=` 填错（加密时最容易把 LUKS 容器 UUID 当成 root=）；或 `90-vduse-qcow2.rules` 没匹配、finished gate 未放行；或 udev 没建好 by-uuid 链接，见下方「加密时卡在 initqueue」 |
+| 进系统后 QSD 立刻被杀 | unit 少了 `RemainAfterExit=yes` / `KillMode=process`，ExecStart 退出后 cgroup 被清理；`systemctl show -p KillMode -p RemainAfterExit vduse-qcow2.service` |
+| initqueue 超时、"does not exist" | `root=` 填错（加密时最容易把 LUKS 容器 UUID 当成 root=）；或 `90-vduse-qcow2.rules` 没匹配、unit 没成功、finished gate 未放行；或 udev 没建好 by-uuid 链接，见下方「加密时卡在 initqueue」 |
 | 加密时不弹密码、`90-crypt.sh` 一直不过 | 先看是不是 `rd.debug` 刷屏把密码提示盖住了；再确认 initramfs 里有 `/etc/crypttab`（Live 环境生成时最容易漏）、容器 by-uuid 链接已建好。见下方「加密时卡在 initqueue」 |
 | `Unit systemd-cryptsetup@…service could not be found`、`cryptsetup.target` inactive | Live 环境生成时 `70crypt` / `71systemd-cryptsetup` 被 hostonly 跳过，缺 generator 与 unit 模板；`lsinitrd \| grep systemd-cryptsetup` 可确认。重建时加 `--add "crypt systemd-cryptsetup"`（`install.sh --crypttab` 已自动加），见 5.1 节 |
 | `sysroot.mount` 挂不上 | `rootfstype` / `rootflags` 不对，回 `/boot/loader/entries/*.conf` 抄 `options`；btrfs 别漏 `subvol=root` |

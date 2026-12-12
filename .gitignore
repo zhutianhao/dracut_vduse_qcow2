@@ -6,6 +6,7 @@
 *.log
 *.pid
 *~
+*.swp
 
 # install.sh --crypttab 会把真实 UUID 写进模块资源，不要提交
 modules.d/95vduse-qcow2/crypttab
