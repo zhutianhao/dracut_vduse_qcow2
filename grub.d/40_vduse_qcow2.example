@@ -1,0 +1,35 @@
+# 示例：把这段追加到真机宿主系统的 /etc/grub.d/40_custom
+# （宿主是 Fedora 时执行 grub2-mkconfig；是 deepin/Ubuntu 时执行 update-grub）
+#
+# 全部 <...> 占位符按 README 第 5 节 / extract-boot-files.sh 的输出替换。
+#
+# 下面这份是**启用了 LUKS 磁盘加密**的配置（Fedora 安装时勾选"加密我的数据"）。
+# 没加密的话删掉 rd.luks.uuid 那一行即可，其余不变。
+
+menuentry 'Fedora (qcow2 / vduse)' {
+    search --file --set=root /fedora_img/.fedora_img_root
+    linux /fedora_img/vmlinuz-<KVER> \
+        root=UUID=<解密后 btrfs 的 UUID，从 BLS options 的 root= 抄> \
+        ro rootflags=subvol=root \
+        rd.luks.uuid=luks-<LUKS 容器 UUID> \
+        rd.vduse.enable=1 \
+        rd.vduse.host=UUID=<承载 qcow2 的物理分区 UUID> \
+        rd.vduse.img=/fedora_img/fedora.qcow2
+    initrd /fedora_img/initramfs-<KVER>.img
+}
+
+# 说明：
+#   root=          **LUKS 解密后** btrfs 的 UUID。加密安装时绝不能用
+#                  blkid 直接读 /dev/vda3 得到的 UUID —— 那是 LUKS 容器的，
+#                  属于 rd.luks.uuid。root= 从 /boot/loader/entries/*.conf
+#                  的 options 行抄（extract-boot-files.sh 会打印这一行）。
+#   rd.luks.uuid=  LUKS 容器 UUID，用 blkid -o value -s UUID /dev/nbd0p3 取。
+#                  dracut 靠它生成 70-luks.rules，在 udev 事件里触发
+#                  systemd-cryptsetup；真机启动时会弹密码提示。
+#                  未加密时整行删掉。
+#   ro / rootflags= 从 BLS options 抄；Fedora 默认 ro + btrfs subvol=root。
+#                  装成 ext4 时去掉 rootflags 并加 rootfstype=ext4。
+#   rd.vduse.host= 承载 qcow2 的物理分区；rd.vduse.img= 相对该分区根目录的路径
+#   rd.debug       排查时临时加 `rd.debug loglevel=7`；加密场景别长期开着，
+#                  警告刷屏会把输入密码的提示盖住（见附录 B）。
+#   UEFI + Secure Boot 的宿主若不接受 linux/initrd，改用 linuxefi/initrdefi

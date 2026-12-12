@@ -1,0 +1,11 @@
+# 安装镜像体积过大，不纳入版本库
+*.iso
+*.qcow2
+
+# 运行时生成的临时文件
+*.log
+*.pid
+*~
+
+# install.sh --crypttab 会把真实 UUID 写进模块资源，不要提交
+modules.d/95vduse-qcow2/crypttab
